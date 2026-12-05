@@ -1,0 +1,27 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: checkout
+
+  datasource:
+    url: jdbc:postgresql://localhost:5432/checkout_lab_db
+    username: checkout
+    password: checkout123
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+
+    show-sql: true
+    open-in-view: false
+
+    properties:
+      hibernate:
+        format_sql: true
+
+
+  sql:
+    init:
+        mode: always

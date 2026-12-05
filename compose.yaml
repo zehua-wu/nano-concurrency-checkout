@@ -1,0 +1,18 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: checkout-lab-postgres
+
+    environment:
+      POSTGRES_DB: checkout_lab_db
+      POSTGRES_USER: checkout
+      POSTGRES_PASSWORD: checkout123
+
+    ports:
+      - "127.0.0.1:5432:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+volumes:
+  postgres_data:
