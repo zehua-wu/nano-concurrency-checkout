@@ -11,14 +11,17 @@ import java.util.UUID;
 public interface InventoryRepository
         extends JpaRepository<Inventory, UUID> {
 
-    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Modifying(
+    flushAutomatically = true,
+    clearAutomatically = true
+    )
     @Query(value = """
             UPDATE inventory
             SET stock = :newStock
             WHERE product_id = :productId
             """, nativeQuery = true)
-    int decreaseStockByProductId(
-            @Param("productId") UUID productId,
-            @Param("quantity") int quantity
+    int updateStock(
+        @Param("productId") UUID productId,
+        @Param("newStock") int newStock
     );
 }
