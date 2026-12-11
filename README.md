@@ -22,7 +22,7 @@
 `InventoryRepository.java` 中的库存更新方法：
 
 ```java
-@Modifying(flushAutomatically = true, clearAutomatically = true)
+@Modifying
 @Query(value = """
         UPDATE inventory
         SET stock = :newStock
@@ -64,22 +64,16 @@ public CheckoutResponse checkout(CheckoutRequest request) {
     // MODIFY: 在 Java 内存中计算剩余库存
     int newStock = currentStock - request.quantity();
 
-    // 实验时可在此插入日志和 Thread.sleep(2000)
+    // 当前实验在写回前打印库存，并暂停约两秒
 
     // WRITE: 将计算结果写回数据库
-    int affectedRows = inventoryRepository.updateStock(
-        request.productId(), newStock
-    );
-
-    if (affectedRows != 1) {
-        throw new IllegalStateException("Inventory update failed");
-    }
+    inventoryRepository.updateStock(request.productId(), newStock);
 
     // 后续：创建订单、orderRepository.save(order)、返回 CheckoutResponse
 }
 ```
 
-以上是原理展示片段，不是完整可编译的方法；保留项目中原有的订单创建和返回逻辑即可。
+片段展示了读、检查、计算和写回的顺序。完整实现见 [CheckoutService.java](src/main/java/com/example/checkout/service/CheckoutService.java)。
 
 ### 2.3 两个请求为什么都会成功？
 
@@ -141,299 +135,81 @@ Spring Boot 内嵌 Tomcat 已经管理工作线程池。不同请求可以由不
 
 当前数据库默认隔离级别是 `READ COMMITTED`。两个事务可以读取同一个已提交库存，然后各自计算并写回旧值。单个事务的原子性与跨事务 Read-Modify-Write 的并发安全，是两个不同的问题。
 
-## 3. 实验环境与准备
+## 3. 启动实验
 
-在项目根目录 `nano-concurrency/checkout` 下执行命令。建议使用三个 Git Bash Terminal：
+打开 Docker Desktop。在 `nano-concurrency/checkout` 目录开三个 Git Bash 终端。
 
-| Terminal | 用途 |
+| 终端 | 用途 |
 | --- | --- |
-| 1 | 运行 Spring Boot，观察服务端日志 |
-| 2 | 进入 Docker 中的 PostgreSQL，检查和重置数据 |
-| 3 | 发送 curl 请求 |
+| 1 | 启动 Spring Boot，观察 Tomcat 日志 |
+| 2 | 用容器中的 `psql` 创建测试商品，查询库存和订单 |
+| 3 | 运行脚本，查看两个 curl 的响应 |
 
-本项目启动日志显示实际使用的数据库是 `checkout_lab_db`，不是此前教程中的 `checkout_db`。下面以 Compose 服务名 `postgres`、数据库用户 `checkout`、API 端口 `8080`、测试商品 UUID `00000000-0000-0000-0000-000000000001` 为例。如果本地配置有所变化，以 `application.yml` 和数据库中的实际数据为准。
-
-### 3.1 增大竞态出现的概率（可选，仅用于实验）
-
-在 Service 中计算 `newStock` 后、调用 `updateStock()` 前加入：
-
-```java
-System.out.printf(
-    "[%s] currentStock=%d, newStock=%d%n",
-    Thread.currentThread().getName(),
-    currentStock,
-    newStock
-);
-
-try {
-    Thread.sleep(2000);
-} catch (InterruptedException e) {
-    Thread.currentThread().interrupt();
-    throw new IllegalStateException(e);
-}
-```
-
-`Thread.sleep(2000)` 暂停当前 Tomcat 工作线程约两秒，为其他请求提供读取相同旧库存的机会。它不会创建新线程，也不是锁。事务及已经持有的资源不会因为 sleep 自动释放。
-
-这个延迟只是为了提高复现概率，并不能严格保证线程执行顺序。正式压测或正常业务代码应移除它。
-
-### 3.2 启动后端（Terminal 1）
+在终端 1 执行以下命令。如果本机使用 Compose 插件，把下文的 `docker-compose` 换成 `docker compose`。
 
 ```bash
-docker compose up -d
-docker compose ps
+docker-compose up -d postgres
 ./gradlew bootRun
 ```
 
-看到 `Started CheckoutApplication` 和 Tomcat 监听 8080 端口后，保持 Terminal 1 运行。修改 Java 代码后，先用 Ctrl+C 停止旧进程，再重新启动。
+看到 `Started CheckoutApplication` 后，保持终端 1 运行。应用使用 `http://localhost:8080`，数据库是 `checkout_lab_db`。
 
-### 3.3 连接数据库（Terminal 2）
+## 4. 创建一件测试商品并查询初始状态
 
-```bash
-docker compose exec postgres psql -U checkout -d checkout_lab_db
-```
-
-命令解释：
-
-| 参数 | 含义 |
-| --- | --- |
-| `docker compose exec` | 在正在运行的 Compose 服务容器中执行命令 |
-| `postgres` | compose.yaml 中的服务名，不一定是容器名 |
-| `psql` | PostgreSQL 命令行客户端 |
-| `-U checkout` | 使用 checkout 数据库用户 |
-| `-d checkout_lab_db` | 连接指定数据库 |
-
-进入 psql 后，执行：
-
-```sql
-SELECT current_database(), current_user;
-SHOW transaction_isolation;
-```
-
-查看表和表结构：
-
-```text
-\dt
-\d inventory
-\d orders
-```
-
-查看数据：
-
-```sql
-SELECT * FROM inventory;
-SELECT * FROM orders;
-```
-
-`\dt`、`\d`、`\q` 是 psql 客户端命令，不是 SQL，不需要分号；普通 SQL 语句需要分号。输入 `\q` 即可退出 psql。
-
-### 3.4 重置本次实验数据
-
-在没有其他下单请求执行时，进入 psql 后运行以下 SQL。它会删除指定测试商品的历史订单，只用于本地实验数据库。
-
-```sql
-BEGIN;
-
-DELETE FROM orders
-WHERE product_id = '00000000-0000-0000-0000-000000000001';
-
-UPDATE inventory
-SET stock = 1, version = 0
-WHERE product_id = '00000000-0000-0000-0000-000000000001';
-
-COMMIT;
-```
-
-检查 UPDATE 返回 `UPDATE 1`，并确认测试商品库存为 1、version 为 0、没有关联订单。如果商品不存在，请先检查 `data.sql` 或使用数据库中实际存在的商品 UUID。
-
-```sql
-SELECT * FROM inventory
-WHERE product_id = '00000000-0000-0000-0000-000000000001';
-
-SELECT * FROM orders
-WHERE product_id = '00000000-0000-0000-0000-000000000001';
-```
-
-## 4. 实验 A：顺序执行（Sequential Checkout）
-
-在 Terminal 3 中发送第一个请求：
+在终端 2 的 **Git Bash 提示符**下运行。命令通过 `psql -c` 执行一次 `INSERT`，然后把新商品的 UUID 保存在当前终端的 `product_id` 变量里。
 
 ```bash
-curl -i -X POST http://localhost:8080/api/checkout \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId":"00000000-0000-0000-0000-000000000101",
-    "productId":"00000000-0000-0000-0000-000000000001",
-    "quantity":1
-  }'
+product_id=$(docker-compose exec -T postgres psql -X -qAt -v ON_ERROR_STOP=1 -U checkout -d checkout_lab_db -c "INSERT INTO inventory (product_id, stock, version) VALUES (gen_random_uuid(), 1, 0) RETURNING product_id;")
+printf 'bash scripts/test-checkout-race.sh %s\n' "$product_id"
 ```
 
-等待返回结果，再发送第二个请求：
+保留终端 2 和它的 `product_id`，查询测试前的状态。
 
 ```bash
-curl -i -X POST http://localhost:8080/api/checkout \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId":"00000000-0000-0000-0000-000000000102",
-    "productId":"00000000-0000-0000-0000-000000000001",
-    "quantity":1
-  }'
+docker-compose exec -T postgres psql -U checkout -d checkout_lab_db -c "SELECT i.product_id, i.stock, COUNT(o.id) AS order_count, COALESCE(SUM(o.quantity), 0) AS sold_quantity, i.stock + COALESCE(SUM(o.quantity), 0) = 1 AS consistent FROM inventory i LEFT JOIN orders o ON o.product_id = i.product_id WHERE i.product_id = '$product_id' GROUP BY i.product_id, i.stock;"
 ```
 
-预期：A 返回 HTTP 201，B 返回 HTTP 409；库存为 0，只产生 1 个订单。说明顺序执行时业务逻辑正确。
+初始状态应为 `stock = 1`、`order_count = 0`、`sold_quantity = 0`、`consistent = t`。
 
-## 5. 实验 B：并发执行（Concurrent Checkout）
+## 5. 发送两个并发请求
 
-先重新执行第 3.4 节的重置 SQL，将测试商品库存恢复为 1，删除其订单。
+把终端 2 打印的那条 `bash scripts/test-checkout-race.sh ...` 命令复制到终端 3 执行。[测试脚本](scripts/test-checkout-race.sh) 用两个后台 curl 进程向 `POST /api/checkout` 发送请求。两个用户各买 1 件，`productId` 相同。脚本等两次请求结束后，分别打印状态码和响应体。
 
-然后在 Terminal 3 中一次性粘贴下面的 Git Bash 命令：
+复现时，两边都返回 `HTTP 201 Created`，各有一个不同的 `orderId`。终端 1 也会看到两个 Tomcat 工作线程各读到了 `currentStock=1`。当前实验代码已经在读库存和写回之间暂停约两秒，方便这两个请求重叠。
+
+## 6. 查库并判断结果
+
+等两个 curl 结束后，回到终端 2，重新执行第 4 节的 **查询命令**。如果终端 2 已关闭，从 curl 响应复制 `productId`，在新的 Git Bash 窗口执行 `product_id='这里粘贴完整的 productId'`，再运行查询。查询结果里的 `product_id` 应与响应里的 `productId` 一致。
+
+查两笔订单的明细：
 
 ```bash
-curl -s -o /dev/null -w "User A: HTTP %{http_code}\n" \
-  -X POST http://localhost:8080/api/checkout \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId":"00000000-0000-0000-0000-000000000101",
-    "productId":"00000000-0000-0000-0000-000000000001",
-    "quantity":1
-  }' &
-
-curl -s -o /dev/null -w "User B: HTTP %{http_code}\n" \
-  -X POST http://localhost:8080/api/checkout \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId":"00000000-0000-0000-0000-000000000102",
-    "productId":"00000000-0000-0000-0000-000000000001",
-    "quantity":1
-  }' &
-
-wait
+docker-compose exec -T postgres psql -U checkout -d checkout_lab_db -c "SELECT id, user_id, quantity, created_at FROM orders WHERE product_id = '$product_id' ORDER BY created_at;"
 ```
 
-### 5.1 curl 与 Bash 参数说明
+| 场景 | HTTP 响应 | 剩余库存 | 订单数 | 已售数量 | 库存一致 |
+| --- | --- | ---: | ---: | ---: | --- |
+| 测试前 | — | 1 | 0 | 0 | `t` |
+| 顺序下单 | 第一次 `201`，第二次 `409` | 0 | 1 | 1 | `t` |
+| 并发复现超卖（实测） | 两次 `201` | 0 | 2 | 2 | `f` |
 
-| 命令/参数 | 含义 |
-| --- | --- |
-| `curl` | 命令行 HTTP 客户端 |
-| `-X POST` | 指定 HTTP 请求方法为 POST（这里也可由 `-d` 隐式指定） |
-| `-H "Content-Type: application/json"` | 告诉服务器请求 Body 为 JSON |
-| `-d '...'` | 设置请求 Body；外层单引号让 Bash 保留 JSON 中的双引号 |
-| `-i` | 显示 HTTP 响应头以及响应 Body |
-| `-s` | 静默模式，不显示进度条和 curl 错误提示 |
-| `-o /dev/null` | 丢弃响应 Body，避免输出大量 JSON |
-| `-w "...%{http_code}\n"` | 请求结束后按指定格式输出 HTTP 状态码；`\n` 为换行 |
-| 行尾 `\` | Bash 续行符，表示命令还没结束 |
-| 行尾 `&` | 后台启动当前命令，不等待它结束就执行下一条命令 |
-| `wait` | 等待当前 shell 的后台任务完成 |
+`201` 表示订单已创建，`409` 在这里表示库存不足。库存一致性按 **初始库存 = 剩余库存 + 已售数量** 判断。并发实测中 `1 ≠ 0 + 2`，因此超卖 1 件。如果并发时只看到一个 `201` 和一个 `409`，这次请求可能错开了。重新执行第 4 节创建新商品，再用新的 UUID 测试。
 
-两条 curl 命令在两个客户端进程中并发执行，Tomcat 可以使用两个工作线程处理它们。`&` 不保证它们在完全相同的时刻到达服务器。
+想做顺序对照时，先按第 4 节创建另一个库存为 1 的商品。然后在终端 2 依次执行下面两条 curl，等第一条返回再执行第二条。最后用同一条查询核对结果。
 
-注意：userId 和 productId 使用 UUID，所以 JSON 中必须用合法的 UUID 字符串；quantity 是整数。测试用户 ID 不需要事先存在，因为当前实验没有用户表。
-
-### 5.2 输出交错现象
-
-本次已观察到的实际 curl 输出：
-
-```text
-[1] 2243
-[2] 2252
-UUsseerr  AB::  HHTTTTPP  220011
+```bash
+curl -i http://localhost:8080/api/checkout -H 'Content-Type: application/json' -d "{\"userId\":\"00000000-0000-0000-0000-000000000101\",\"productId\":\"$product_id\",\"quantity\":1}"
+curl -i http://localhost:8080/api/checkout -H 'Content-Type: application/json' -d "{\"userId\":\"00000000-0000-0000-0000-000000000102\",\"productId\":\"$product_id\",\"quantity\":1}"
 ```
 
-`[1]`、`[2]` 是 Bash 的后台任务编号，后面的数字是进程 ID（不同运行会变化）。两个 curl 同时向同一个 Terminal 写入字符，因此输出出现交错；其中两个状态码均为 201。
+### 终端排查
 
-正常分行的输出应该类似：
+- 如果看到 `stock = 1` 且订单数为 `0`，先核对所查 UUID 与 curl 响应里的 `productId`。
+- 如果在交互式 `psql` 里看到 `INSERT 0 1` 每秒出现，按 `Ctrl+C` 停止 `\watch`，再单独输入 `\q` 退出。`\watch` 会重跑查询缓冲区里的语句，粘贴错行时可能反复执行 `INSERT`。回到 Git Bash 后用上面的 `psql -c "SELECT ..."` 查一次即可。
 
-```text
-User A: HTTP 201
-User B: HTTP 201
-```
+## 7. 实验要点
 
-如果希望避免终端输出交错，可以分别将两个请求的输出重定向到 `a.result` 和 `b.result`（将原命令行尾的 `&` 分别改成 `> a.result &` 和 `> b.result &`），等待完成后再执行 `cat a.result b.result`。遇到 HTTP 500 时，去掉 `-o /dev/null`，使用 `-i` 查看响应 Body，并检查 Spring Boot 异常日志。
-
-### 5.3 服务端日志（预期示例）
-
-如果添加了第 3.1 节的日志，可在 Terminal 1 中观察：
-
-```text
-[http-nio-8080-exec-1] currentStock=1, newStock=0
-[http-nio-8080-exec-2] currentStock=1, newStock=0
-```
-
-线程编号及日志顺序可能不同。关键是确认两个线程都在写回之前读到了 1。两个 201 已经观察到，但最终数据库状态仍需通过下一节 SQL 验证。
-
-## 6. 在 PostgreSQL 中验证实验结果
-
-在 Terminal 2 的 psql 中执行：
-
-```sql
-SELECT * FROM inventory
-WHERE product_id = '00000000-0000-0000-0000-000000000001';
-
-SELECT * FROM orders
-WHERE product_id = '00000000-0000-0000-0000-000000000001';
-
-SELECT COUNT(*) AS order_count,
-       COALESCE(SUM(quantity), 0) AS sold_quantity
-FROM orders
-WHERE product_id = '00000000-0000-0000-0000-000000000001';
-```
-
-- `COUNT(*)`：订单记录数量。
-- `SUM(quantity)`：实际卖出的商品数量；一个订单可能包含多件商品。
-- `COALESCE(..., 0)`：没有订单时将 SUM 返回的 NULL 转为 0。
-
-假设初始库存为 1、订单为空，预期对照结果：
-
-| 指标 | 实验 A：顺序执行 | 实验 B：复现竞态后 |
-| --- | ---: | ---: |
-| 请求数 | 2 | 2 |
-| HTTP 201 | 1 | 2 |
-| HTTP 409 | 1 | 0 |
-| 剩余库存 | 0 | 0 |
-| version | 0 | 0 |
-| 订单数 | 1 | 2 |
-| 实际售出数量 | 1 | 2 |
-| 超卖数量 | 0 | 1 |
-
-### 6.1 一条 SQL 检查库存一致性
-
-在没有补货、取消订单等额外操作的本次实验中，应满足：
-
-```text
-初始库存 = 剩余库存 + 已售商品数量
-```
-
-使用以下 SQL 直接验证（初始库存为 1；以后调整库存时记得同步修改查询中的初始值）：
-
-```sql
-SELECT
-    i.product_id,
-    1 AS initial_stock,
-    i.stock AS remaining_stock,
-    COUNT(o.id) AS order_count,
-    COALESCE(SUM(o.quantity), 0) AS sold_quantity,
-    i.stock + COALESCE(SUM(o.quantity), 0) = 1 AS consistent
-FROM inventory i
-LEFT JOIN orders o ON i.product_id = o.product_id
-WHERE i.product_id = '00000000-0000-0000-0000-000000000001'
-GROUP BY i.product_id, i.stock;
-```
-
-顺序实验预期 `consistent = true`；成功复现并发超卖后，预期 `consistent = false`，因为 `0 + 2 != 1`。
-
-如果并发实验只返回一个 201 和一个 409，说明这一次没有发生目标竞态，不能据此认定代码已经线程安全。重置数据后再试，或检查是否在读写之间加入了实验延迟、是否已经关闭原子扣减及版本校验。
-
-## 7. 实验结论
-
-- Tomcat 可以在没有手动创建 Thread 的情况下并发执行 CheckoutService。
-- Java 局部变量不共享，并不代表整个业务操作是并发安全的，因为数据库库存记录是共享资源。
-- SELECT、Java 中计算库存、UPDATE 是分开的操作。普通 UPDATE 的行锁只能保护写入过程，不能修复使用旧库存计算出的错误结果。
-- `@Transactional` 可以保证单次下单中的库存更新与订单写入一起提交或回滚，但不能独自防止这种跨事务丢失更新。
-- 当前分支故意保留这个问题，后续将通过 `synchronized`、`ReentrantLock`、数据库悲观锁、乐观锁和原子条件 UPDATE 逐步解决，并复用同一套测试验证。
-
-后续 CAS / AtomicInteger 和 AQS 实验将重点解释 JVM 内存中的原子操作与同步机制。它们与数据库记录的并发控制不是同一层的问题，不能简单地用一个 AtomicInteger 就替代数据库事务和库存一致性设计。
-
----
-
-本 README 根据当前实验代码、数据库启动日志及已观察到的两个 HTTP 201 整理。数据库最终结果和服务端示例日志属于待验证的预期值，不是已记录的实测结果。
+- Tomcat 可以用两个工作线程并发处理两个正常的 HTTP 请求。两个事务各自读库存，却访问同一条数据库记录。
+- 在 `READ COMMITTED` 下，两个事务都可能读到库存 `1` 并各自计算出 `0`。普通 `UPDATE` 会锁住正在修改的行，但第二个事务随后仍然可以把先前算出的 `0` 写入，导致两笔订单只对应一次实际库存扣减。
+- `@Transactional` 让单笔订单的库存更新和订单写入一起提交或回滚。跨事务的读取、计算和回写仍然可能交错。
+- 判断超卖要把 HTTP 响应和数据库数据对起来。即使剩余库存是 `0`，只要库存加已售数量超过初始库存，就可以判定这次实验发生了超卖。
